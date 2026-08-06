@@ -1,6 +1,7 @@
 package retry
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 
 func TestRetry(t *testing.T) {
 	a := assert.New(t)
+	ctx := context.Background()
 
 	zeroJitterPolicy := &Policy{MaxAttempts: 3}
 	zeroJitterPolicy = zeroJitterPolicy.NoJitter()
@@ -40,7 +42,7 @@ func TestRetry(t *testing.T) {
 		err := errors.New("normal error")
 		prev := time.Now()
 		var lastAttempt int
-		_ = policy.Run(func(attempt int) (error, error) {
+		_ = policy.Run(ctx, func(attempt int) (error, error) {
 			slept := time.Since(prev)
 			t.Logf("%v\n", slept)
 			prev = time.Now()
@@ -58,7 +60,7 @@ func TestRetry(t *testing.T) {
 	// fatal error terminates retry loop immediately
 	lastAttempt := 0
 	policy := Policy{MaxAttempts: 100}
-	err := policy.Run(func(attempt int) (error, error) {
+	err := policy.Run(ctx, func(attempt int) (error, error) {
 		lastAttempt = attempt
 		if attempt > 1 {
 			return nil, errors.New("fatal") // simulate fatal error on 2nd attempt
@@ -67,6 +69,24 @@ func TestRetry(t *testing.T) {
 	})
 	a.Equal(err.Error(), "fatal")
 	a.Equal(2, lastAttempt)
+}
+
+func TestContextCancellation(t *testing.T) {
+	a := assert.New(t)
+	policy := &Policy{MaxAttempts: 10, Backoff: 10 * time.Millisecond}
+	reasonToRetry := errors.New("reason to retry")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+
+	err := policy.Run(ctx, func(attempt int) (error, error) {
+		return reasonToRetry, nil
+	})
+	a.True(errors.Is(err, ctx.Err()))
+	a.True(errors.Is(err, reasonToRetry))
 }
 
 func sumDurations(durations []time.Duration) time.Duration {

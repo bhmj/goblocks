@@ -17,7 +17,9 @@ func Reply(w http.ResponseWriter, code int, contentType string, content []byte) 
 		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
 	}
 	w.WriteHeader(code)
-	_, _ = w.Write(content)
+	if len(content) > 0 {
+		_, _ = w.Write(content)
+	}
 	return code, nil
 }
 

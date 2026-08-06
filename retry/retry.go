@@ -1,6 +1,8 @@
 package retry
 
 import (
+	"context"
+	"errors"
 	"math"
 	"math/rand/v2"
 	"time"
@@ -31,7 +33,9 @@ func (p *Policy) NoJitter() *Policy {
 // Run executes fn using retry policy p. Stops retrying on success or after p.Attempts retries.
 // In case fn returns fatal error, Run exits immediately.
 // Note: use `policy.NoJitter().Run(...)` to eliminate jitter. Simple `policy := Policy{Jitter: 0}; policy.Run(...)` will result in default jitter.
-func (p *Policy) Run(fn func(attempt int) (err error, fatal error)) error {
+func (p *Policy) Run(ctx context.Context, fn func(attempt int) (err error, fatal error)) error {
+	p.setDefaults()
+
 	if p.MaxAttempts == 0 {
 		p.MaxAttempts = defaultAttempts
 	}
@@ -60,12 +64,36 @@ func (p *Policy) Run(fn func(attempt int) (err error, fatal error)) error {
 			return nil
 		}
 		if attempt < p.MaxAttempts {
-			time.Sleep(p.calcSleepTime(attempt))
+			timer := time.NewTimer(p.calcSleepTime(attempt))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return errors.Join(ctx.Err(), err)
+			case <-timer.C:
+			}
 		} else {
 			break
 		}
 	}
 	return err
+}
+
+func (p *Policy) setDefaults() {
+	if p.MaxAttempts == 0 {
+		p.MaxAttempts = defaultAttempts
+	}
+	if p.Backoff == 0 {
+		p.Backoff = defaultBackoff
+	}
+	if p.Multiplier == 0 {
+		p.Multiplier = defaultMultiplier
+	}
+	if p.MaxBackoff == 0 {
+		p.MaxBackoff = defaultMaxBackoff
+	}
+	if p.Jitter == 0 && !p.zeroJitter {
+		p.Jitter = defaultJitter
+	}
 }
 
 func (p *Policy) calcSleepTime(attempt int) time.Duration {
