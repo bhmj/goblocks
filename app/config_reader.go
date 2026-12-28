@@ -36,7 +36,7 @@ func (a *application) readConfigStruct(config any) {
 // readConfigFile reads config from the file specified by `--config-file`
 func (a *application) readConfigFile() {
 	pstr := flag.String("config-file", "", "Application YAML config file")
-	doPrint := flag.String("print-config", "", "Print complete config")
+	doPrint := flag.Bool("print-config", false, "Print complete config with secrets redacted")
 	flag.Parse()
 	if pstr == nil || *pstr == "" {
 		syslog.Fatalf("Usage: %s --config-file=/path/to/config.yaml", os.Args[0])
@@ -57,8 +57,10 @@ func (a *application) readConfigFile() {
 	if err != nil {
 		syslog.Fatalf("read config data: %s", err)
 	}
-	if doPrint != nil {
-		a.printConfig()
+	if *doPrint {
+		if err := a.writeConfig(os.Stdout); err != nil {
+			syslog.Fatalf("print config: %s", err)
+		}
 	}
 }
 
@@ -202,20 +204,4 @@ func copySameType(dst, src any) error {
 		}
 	}
 	return nil
-}
-
-func (a *application) printConfig() {
-	allConfigs := make(map[string]any)
-	allConfigs["app"] = a.cfg
-	for i := range a.serviceDefs {
-		allConfigs[a.serviceDefs[i].Name] = a.serviceDefs[i].Config
-	}
-
-	encoder := yaml.NewEncoder(os.Stdout)
-	encoder.SetIndent(2) //nolint:mnd
-	defer encoder.Close()
-
-	if err := encoder.Encode(allConfigs); err != nil {
-		syslog.Fatalf("error encoding YAML: %v", err)
-	}
 }

@@ -8,7 +8,7 @@ import (
 
 type Config struct {
 	Username string `yaml:"username" description:"SMTP server username"`
-	Password string `yaml:"password" description:"SMTP server password"`
+	Password string `yaml:"password" description:"SMTP server password" secret:"true"`
 	Server   string `yaml:"server" description:"SMTP server host"`
 	Port     int    `yaml:"port" description:"SMTP server port" default:"587"`
 	From     string `yaml:"from" description:"Sender address for user confirmation"`

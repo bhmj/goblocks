@@ -26,7 +26,9 @@ Any service built with **Goblocks App** framework contains out of the box:
 
 Make yourself familiar with the examples in the `/examples/` dir. Currently there's a [Factorial service](https://github.com/bhmj/goblocks/blob/master/examples/factorial/factorial.go) example that calculates factorials of integers.
 
-All application settings are located in [config.yaml](https://github.com/bhmj/goblocks/blob/master/examples/factorial/config.yaml). The only allowed argument for the binary is a `--config-file=/path/to/config.yaml`.
+All application settings are located in [config.yaml](https://github.com/bhmj/goblocks/blob/master/examples/factorial/config.yaml). The binary accepts two arguments:
+ - `--config-file=/path/to/config.yaml` (required);
+ - `--print-config` prints the complete config on start. Secrets are redacted: these are the fields tagged `secret:"true"` and the fields whose name or description looks like a secret. Tag a field with `secret:"false"` to print it anyway.
 
 Look at the [test-factorial.sh](https://github.com/bhmj/goblocks/blob/master/examples/factorial/test-factorial.sh) -- it demostrates the use of the Kubernetes readiness endpoint to verify that the service has started.
 
@@ -55,6 +57,26 @@ The "app" config section (the structure is located in [/app/config.go](https://g
 
 Starting from v0.5.0 the framework requires the service to have `GetSessionData(SID int) (Data any, error nul)` method. This method is called by the framework middleware for every endpoint having `Options.SIDRequired = true`. The endpoint reads the session data from the context using `httpserver.ContextSessionData` key.
 
+## Client IP
+
+`r.RemoteAddr` contains the client IP address without a port. If the app runs behind a reverse proxy, list the proxy addresses in the config, otherwise `X-Forwarded-For` and `X-Real-IP` are ignored and all requests appear to come from the proxy:
+
+```yaml
+app:
+  http:
+    trustedProxies: [10.0.0.0/8, "fd00::/8"]
+```
+
+## Shutdown
+
+On SIGINT, SIGTERM, SIGQUIT or a failure of any service the app:
+ 1. reports "not ready" and waits for `shutdownDelay`, still serving requests;
+ 2. stops accepting requests and waits for the running ones, up to `http.shutdownTimeout`;
+ 3. cancels the context passed to `Service.Run` and waits for services, up to `http.shutdownTimeout`;
+ 4. closes DB connections opened by `dbase.New` and calls other functions registered with `lifecycle.OnShutdown`.
+
+The second signal terminates the app immediately.
+
 ## Considerations and gotchas
 
 - **Important**: The project is still in development mode and not production ready. Breaking changes may occur.
@@ -62,6 +84,10 @@ Starting from v0.5.0 the framework requires the service to have `GetSessionData(
 
 ## Breaking changes
 
+ * **Unreleased**:
+   - Forwarding headers are ignored unless the proxy is listed in `http.trustedProxies`.
+   - `--print-config` is a boolean flag. The config is no longer printed on every start.
+   - `sentry.Service` handler re-panics after reporting.
  * **v0.5.0**: The default YAML key convention for Config fields is now **camelCase**. Multiple Config YAML keys were modified, config files must be converted.
 
 ## Roadmap

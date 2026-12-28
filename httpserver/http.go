@@ -45,6 +45,7 @@ type httpserver struct {
 	logger  log.MetaLogger
 	metrics *serviceMetrics
 
+	clientIP *clientIPResolver
 	listener net.Listener
 }
 
@@ -74,14 +75,13 @@ func NewServer(
 	// connection limiting ->
 	// rate limiting ->
 	// authentication ->
-	// sentry handler ->
-	// authentication ->
-	// sentry handler ->
-	// panic logging (logs panic and repanics for sentry) ->
+	// recovery (stops panics) ->
+	// sentry handler (reports panic and repanics) ->
+	// request ID + panic logging (logs panic, replies with an error and repanics for sentry) ->
 	//
 	// -> ROUTER (determine the necessity of further processing)
 	//
-	// instrumentation = request ID + logging + metrics + errorer
+	// instrumentation = client IP + logging + metrics + errorer
 	//
 	// -> SERVICE HANDLER
 
@@ -89,10 +89,16 @@ func NewServer(
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 
+	clientIP, err := newClientIPResolver(cfg.TrustedProxies, logger)
+	if err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+
 	safetyWrappers := func(router Router) http.Handler {
 		var handler http.Handler
 		handler = panicLoggerMiddleware(router, logger)
 		handler = sentryHandler.Handle(handler)
+		handler = recoverMiddleware(handler)
 		handler = authMiddleware(handler, authProvider)
 		handler = rateLimiterMiddleware(handler, rateLimiter)
 		handler = connLimiterMiddleware(handler, connWatcher, cfg.OpenConnLimit)
@@ -103,11 +109,12 @@ func NewServer(
 	}
 
 	srv := &httpserver{
-		name:    "http",
-		logger:  logger,
-		metrics: metrics,
-		cfg:     cfg,
-		router:  router,
+		name:     "http",
+		logger:   logger,
+		metrics:  metrics,
+		cfg:      cfg,
+		router:   router,
+		clientIP: clientIP,
 		server: &http.Server{
 			ReadTimeout: cfg.ReadTimeout,
 			ConnState:   connWatcher.OnStateChange,
@@ -115,7 +122,6 @@ func NewServer(
 		},
 	}
 
-	var err error
 	srv.listener, err = InitListener(cfg)
 	if err != nil {
 		logger.Error(err.Error())
@@ -153,6 +159,7 @@ func (s *httpserver) Run(ctx context.Context) error {
 		err := s.server.Shutdown(ctx) //nolint:contextcheck
 		if err != nil {
 			s.logger.Error("failed to shutdown server", log.String("name", s.name), log.Error(err))
+			_ = s.server.Close() // cancels the remaining requests
 		}
 		return nil
 	}
@@ -162,6 +169,6 @@ func (s *httpserver) HandleFunc(service, endpoint, method, path string, handler 
 	s.router.HandleFunc(
 		method,
 		"/"+strings.TrimPrefix(path, "/"),
-		instrumentationMiddleware(handler, s.logger, s.metrics, service, endpoint, sessionGetter),
+		instrumentationMiddleware(handler, s.logger, s.metrics, service, endpoint, sessionGetter, s.clientIP),
 	)
 }

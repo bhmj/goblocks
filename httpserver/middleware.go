@@ -3,13 +3,14 @@ package httpserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/bhmj/goblocks/apiauth"
 	"github.com/bhmj/goblocks/httpreply"
 	"github.com/bhmj/goblocks/log"
+	"github.com/getsentry/sentry-go"
 	"github.com/google/uuid"
 	"golang.org/x/time/rate"
 )
@@ -22,6 +23,11 @@ type ContextKey string
 const (
 	ContextRequestID   ContextKey = "requestID"
 	ContextSessionData ContextKey = "sessionData"
+)
+
+var (
+	errInternal = errors.New("internal server error")
+	errPanic    = errors.New("panic")
 )
 
 // before router middlewares
@@ -59,16 +65,55 @@ func authMiddleware(next http.Handler, auth apiauth.Auth) http.HandlerFunc {
 	}
 }
 
+// panicLoggerMiddleware assigns a request ID, logs panics, replies with an error and re-panics for Sentry.
 func panicLoggerMiddleware(next http.Handler, logger log.MetaLogger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		reqID := uuid.New().String()
+		if hub := sentry.GetHubFromContext(r.Context()); hub != nil {
+			hub.Scope().SetTag("request_id", reqID)
+		}
+		r = r.WithContext(context.WithValue(r.Context(), ContextRequestID, reqID))
+
 		defer func() {
-			if e := recover(); e != nil {
-				err, _ := e.(error)
-				rid := r.Context().Value(ContextRequestID)
-				reqID, _ := rid.(string)
-				logger.Error("PANIC", log.String("rid", reqID), log.Stack("stack"))
-				_, _ = httpreply.Error(w, err, http.StatusInternalServerError)
+			e := recover()
+			if e == nil {
+				return
+			}
+			if e != http.ErrAbortHandler { //nolint:errorlint,err113
+				logger.Error("PANIC",
+					log.String("rid", reqID),
+					log.String("method", r.Method),
+					log.String("uri", r.RequestURI),
+					log.String("panic", fmt.Sprint(e)),
+					log.Stack("stack"),
+				)
 				logger.Flush()
+				if !responseStarted(w) {
+					_, _ = httpreply.Error(w, errInternal, http.StatusInternalServerError)
+				}
+			}
+			panic(e)
+		}()
+		next.ServeHTTP(w, r)
+	}
+}
+
+// responseStarted tells if the handler has already sent a part of the response.
+// It relies on the response writer provided by the Sentry handler.
+func responseStarted(w http.ResponseWriter) bool {
+	rw, ok := w.(interface {
+		Status() int // 200 if not yet sent
+		BytesWritten() int
+	})
+	return ok && (rw.BytesWritten() > 0 || rw.Status() != http.StatusOK)
+}
+
+// recoverMiddleware stops panics which have already been logged and reported.
+func recoverMiddleware(next http.Handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if e := recover(); e == http.ErrAbortHandler { //nolint:errorlint,err113
+				panic(e) // a request to net/http to drop the connection
 			}
 		}()
 		next.ServeHTTP(w, r)
@@ -99,23 +144,14 @@ func instrumentationMiddleware(
 	metrics *serviceMetrics,
 	service, endpoint string,
 	sessionGetter SessionDataGetter,
+	clientIP *clientIPResolver,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 
-		// get real remote address
-		remoteAddr := r.RemoteAddr
-		if x, found := r.Header["X-Forwarded-For"]; found {
-			remoteAddr = x[0]
-		} else if x, found := r.Header["X-Real-Ip"]; found {
-			remoteAddr = x[0]
-		} else if x, found := r.Header["X-Real-IP"]; found { //nolint:staticcheck
-			remoteAddr = x[0]
-		}
-		r.RemoteAddr = strings.Split(remoteAddr, ":")[0]
+		r.RemoteAddr = clientIP.resolve(r)
 
-		// request ID
-		reqID := uuid.New().String()
+		reqID, _ := r.Context().Value(ContextRequestID).(string)
 		// logging
 		fields := []log.Field{
 			log.String("method", r.Method),
@@ -127,7 +163,11 @@ func instrumentationMiddleware(
 		defer contextLogger.Flush()
 
 		ctx := context.WithValue(r.Context(), log.ContextMetaLogger, contextLogger)
-		ctx = context.WithValue(ctx, ContextRequestID, reqID) // used in panic middleware
+
+		// metrics: must be collected even if the handler panics
+		startTime := time.Now()
+		err := errPanic
+		defer func() { metrics.ScoreMethod(service, endpoint, startTime, err) }()
 
 		if sessionGetter != nil { //nolint:nestif
 			// query session data
@@ -145,10 +185,9 @@ func instrumentationMiddleware(
 		}
 
 		contextLogger.Info("start")
-		// metrics
-		startTime := time.Now()
-		code, err := handler(w, r.WithContext(ctx))
-		defer metrics.ScoreMethod(service, endpoint, startTime, err)
+		startTime = time.Now()
+		var code int
+		code, err = handler(w, r.WithContext(ctx))
 		contextLogger.Info("finish", log.Duration("took", time.Since(startTime)))
 		// errorer
 		if err != nil {

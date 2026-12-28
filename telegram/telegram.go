@@ -17,7 +17,7 @@ import (
 type Config struct {
 	Endpoint string `yaml:"endpoint" description:"Telegram callback endpoint"`
 	Port     int    `yaml:"port" description:"Telegram callback port"`
-	BotToken string `yaml:"botToken" description:"Telegram bot token"`
+	BotToken string `yaml:"botToken" description:"Telegram bot token" secret:"true"`
 	ChatID   int64  `yaml:"chatID" description:"Default target chat ID"` //nolint:tagliatelle
 }
 

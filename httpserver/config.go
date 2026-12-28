@@ -23,13 +23,14 @@ type Config struct {
 	StatsPort        int            `yaml:"statsPort" description:"Port number stats server listens on" default:"8081"`
 	UseTLS           bool           `yaml:"useTLS" description:"Use TLS for API calls"` //nolint:tagliatelle
 	TLSCert          string         `yaml:"tlsCert" description:"API TLS cert location"`
-	TLSKey           string         `yaml:"tlsKey" description:"API TLS key location"`
+	TLSKey           string         `yaml:"tlsKey" description:"API TLS key location" secret:"false"`
 	TLSCA            string         `yaml:"tlsCA" description:"Optional CA certificate"` //nolint:tagliatelle
 	TLSUseClientCert bool           `yaml:"tlsUseClientCert" description:"Require and verify client certificate"`
 	TLSClientCA      string         `yaml:"tlsClientCA" description:"Certificate Authority file for checking the authenticity of client"` //nolint:tagliatelle
 	CORS             bool           `yaml:"cors" description:"Allow CORS"`
 	Domain           string         `yaml:"domain" description:"Domain for CORS Access-Control-Allow-Origin header"`
-	Token            string         `yaml:"token" description:"Secret auth token"`
+	Token            string         `yaml:"token" description:"Secret auth token" secret:"true"`
+	TrustedProxies   []string       `yaml:"trustedProxies" description:"IP addresses or CIDR ranges of reverse proxies allowed to set X-Forwarded-For and X-Real-IP"`
 	RateLimit        rate.Limit     `yaml:"rateLimit" description:"Rate limit (RPS)" default:"10000"`
 	OpenConnLimit    int            `yaml:"openConnLimit" description:"Open incoming connection limit" default:"1000"`
 	ReadTimeout      time.Duration  `yaml:"readTimeout" description:"Server read timeout (closes idle keep-alive connection)" default:"5m"`

@@ -10,24 +10,27 @@ import (
 	"os/user"
 	"reflect"
 	"regexp"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/bhmj/goblocks/appstatus"
 	"github.com/bhmj/goblocks/gorillarouter"
 	"github.com/bhmj/goblocks/httpserver"
+	"github.com/bhmj/goblocks/lifecycle"
 	"github.com/bhmj/goblocks/log"
 	"github.com/bhmj/goblocks/metrics"
 	"github.com/bhmj/goblocks/sentry"
 	"github.com/bhmj/goblocks/statserver"
 	"go.uber.org/automaxprocs/maxprocs"
-	"golang.org/x/sync/errgroup"
 )
 
 var (
 	errInvalidServiceName = errors.New("service name must match the unquoted yaml key format (e.g. [a-zA-Z_]+)")
 	errEmptyConfig        = errors.New("config is empty or invalid YAML document")
 )
+
+const sentryFlushTimeout = 2 * time.Second
 
 type application struct {
 	services    map[string]Service
@@ -157,60 +160,93 @@ func (a *application) Run(config any) {
 
 	a.runEverything(appReporter)
 
-	a.logger.Sync() //nolint:errcheck
+	sentryService.Flush(sentryFlushTimeout) // deliver pending events
+	a.logger.Sync()                         //nolint:errcheck
 }
 
-// Run starts the application
+// runEverything starts the servers and services, waits for a signal or a failure and shuts everything down:
+// not ready -> shutdown delay -> drain HTTP -> stop services -> release resources (DB) -> stop stats server.
 func (a *application) runEverything(appReporter appstatus.ServiceStatusReporter) {
-	ctx, cancel := context.WithCancel(context.Background())
-	eg, ctx := errgroup.WithContext(ctx)
+	// each group has its own context to be stopped separately
+	statCtx, stopStat := context.WithCancel(context.Background())
+	defer stopStat()
+	httpCtx, stopHTTP := context.WithCancel(context.Background())
+	defer stopHTTP()
+	serviceCtx, stopServices := context.WithCancel(context.Background())
+	defer stopServices()
+	serviceCtx, closers := lifecycle.WithClosers(serviceCtx)
 
-	// run api server + metrics server
-	eg.Go(func() error {
-		if err := a.statServer.Run(ctx); err != nil {
+	// any failure initiates shutdown
+	failedCtx, fail := context.WithCancelCause(context.Background())
+	defer fail(nil)
+	run := func(wg *sync.WaitGroup, fn func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fn(); err != nil {
+				fail(err)
+			}
+		}()
+	}
+
+	// handlers must be registered before the server starts
+	for name, service := range a.services {
+		a.addHandlers(name, service.GetHandlers(), service.GetSessionData)
+	}
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+	defer signal.Stop(signals)
+
+	var statGroup, httpGroup, serviceGroup sync.WaitGroup
+	run(&statGroup, func() error {
+		if err := a.statServer.Run(statCtx); err != nil {
 			return fmt.Errorf("prometheus server: %w", err)
 		}
 		return nil
 	})
-
-	eg.Go(func() error {
-		if err := a.httpServer.Run(ctx); err != nil {
+	run(&httpGroup, func() error {
+		if err := a.httpServer.Run(httpCtx); err != nil {
 			return fmt.Errorf("api server: %w", err)
 		}
 		return nil
 	})
-
-	// run services
-	for name, service := range a.services {
-		a.addHandlers(name, service.GetHandlers(), service.GetSessionData)
-		eg.Go(func() error {
-			return service.Run(ctx)
-		})
+	for _, service := range a.services {
+		run(&serviceGroup, func() error { return service.Run(serviceCtx) })
 	}
 
 	appReporter.Ready()
 
-	// term handler
-	eg.Go(func() error {
-		ch := make(chan os.Signal, 1)
-		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+	select {
+	case <-failedCtx.Done():
+		a.logger.Error("shutting down on failure", log.Error(context.Cause(failedCtx)))
+	case sig := <-signals:
+		a.logger.Info("signal received", log.String("signal", sig.String()))
+	}
+	signal.Stop(signals) // the second signal terminates the app immediately
 
-		select {
-		case <-ctx.Done():
-			return nil
-		case signal := <-ch:
-			cancel()
-			a.logger.Info("signal received", log.String("signal", signal.String()))
-			a.logger.Info("shutting down", log.Duration("shutdown delay", a.cfg.ShutdownDelay), log.MainMessage())
-			a.logger.Flush()
-			return nil
-		}
-	})
-
-	err := eg.Wait()
 	appReporter.NotReady()
+	a.logger.Info("shutting down", log.Duration("shutdown delay", a.cfg.ShutdownDelay), log.MainMessage())
+	a.logger.Flush()
 	time.Sleep(a.cfg.ShutdownDelay) // wait until k8s get to know it: see readinessProbe/periodSeconds in k8s config
-	if err != nil {
+
+	stopHTTP()
+	httpGroup.Wait() // limited by HTTP shutdown timeout
+
+	stopServices()
+	stopped := waitFor(serviceGroup.Wait, a.cfg.HTTP.ShutdownTimeout)
+	if !waitFor(closers.Close, a.cfg.HTTP.ShutdownTimeout) {
+		a.logger.Warn("resources were not released in time")
+	}
+	// closing the DB interrupts running queries, so the services stuck on them can finish now
+	if !stopped && !waitFor(serviceGroup.Wait, a.cfg.HTTP.ShutdownTimeout) {
+		a.logger.Warn("services did not stop in time")
+	}
+
+	stopStat()
+	statGroup.Wait()
+
+	if err := context.Cause(failedCtx); err != nil {
 		a.logger.Error("terminated with error", log.Error(err))
 		return
 	}
@@ -218,13 +254,30 @@ func (a *application) runEverything(appReporter appstatus.ServiceStatusReporter)
 	a.logger.Info("terminated successfully")
 }
 
+// waitFor calls fn and waits for it to return. It returns false on timeout.
+func waitFor(fn func(), timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
 func (a *application) addHandlers(service string, handlers []HandlerDefinition, sessionGetter httpserver.SessionDataGetter) {
 	for _, h := range handlers {
-		if !h.Options.SIDRequired {
-			sessionGetter = nil // do not query user storage
-		} else if sessionGetter == nil {
-			a.logger.Fatal("SID required but no session getter provided", log.String("service", service), log.String("endpoint", h.Endpoint))
+		var getter httpserver.SessionDataGetter // nil: do not query user storage
+		if h.Options.SIDRequired {
+			if sessionGetter == nil {
+				a.logger.Fatal("SID required but no session getter provided", log.String("service", service), log.String("endpoint", h.Endpoint))
+			}
+			getter = sessionGetter
 		}
-		a.httpServer.HandleFunc(service, h.Endpoint, h.Method, h.Path, h.Func, sessionGetter)
+		a.httpServer.HandleFunc(service, h.Endpoint, h.Method, h.Path, h.Func, getter)
 	}
 }
